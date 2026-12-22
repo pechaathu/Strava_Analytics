@@ -111,7 +111,7 @@ def fetch_streams(token, activity_id):
     response = requests.get(
         f"{API_URL}/activities/{activity_id}/streams",
         headers={"Authorization": f"Bearer {token}"},
-        params={"keys": "time,distance,cadence,heartrate", "key_by_type": "true"},
+        params={"keys": "time,distance,latlng,cadence,heartrate", "key_by_type": "true"},
         timeout=60,
     )
     if response.status_code == 404:
@@ -119,6 +119,39 @@ def fetch_streams(token, activity_id):
     response.raise_for_status()
     data = {name: stream["data"] for name, stream in response.json().items()}
     return data if "time" in data and "distance" in data else None
+
+
+def fetch_gear_name(token, gear_id):
+    response = requests.get(
+        f"{API_URL}/gear/{gear_id}", headers={"Authorization": f"Bearer {token}"}, timeout=30)
+    response.raise_for_status()
+    gear = response.json()
+    return gear.get("name") or f"{gear.get('brand_name', '')} {gear.get('model_name', '')}".strip()
+
+
+def decode_polyline(text):
+    """Strava sends each route as compressed text (Google's encoded polyline format)."""
+    points, position, i = [], [0, 0], 0
+    while i < len(text):
+        for axis in (0, 1):
+            shift = value = 0
+            while True:
+                byte = ord(text[i]) - 63
+                i += 1
+                value |= (byte & 31) << shift
+                shift += 5
+                if byte < 32:
+                    break
+            position[axis] += ~(value >> 1) if value & 1 else value >> 1
+        points.append((position[0] / 1e5, position[1] / 1e5))
+    return points
+
+
+def sample_route(metres, spacing=20):
+    """Left-hand laps of about 1 km in a public park, for the preview only."""
+    angle = np.arange(0, metres, spacing) / 160
+    return list(zip(12.9763 + 160 * np.sin(angle) / 111_195,
+                    77.5929 + 160 * np.cos(angle) / 108_350))
 
 
 def sample_activities():
@@ -138,6 +171,7 @@ def sample_activities():
             "start_date_local": (today - pd.Timedelta(days=back, hours=-19)).isoformat() + "Z",
             "distance": km * 1000, "moving_time": km * pace * 60,
             "total_elevation_gain": km * rng.uniform(0, 4),
+            "route": sample_route(km * 1000), "gear_id": "Sample shoes",
         })
     return rows
 
@@ -147,8 +181,9 @@ def sample_streams(row):
     rng = np.random.default_rng(int(row["id"]))
     distance = np.arange(0, row["Distance (km)"] * 1000, 10.0)
     slowdown = 1 + rng.uniform(-0.02, 0.12) * distance / distance[-1]
-    pace = row["Pace"] * 60 / 1000 * slowdown * rng.normal(1, 0.04, len(distance))
-    return {"distance": distance, "time": np.cumsum(pace * 10)}
+    pace = row["Time (h)"] * 3600 / (row["Distance (km)"] * 1000) * slowdown * rng.normal(1, 0.04, len(distance))
+    return {"distance": distance, "time": np.cumsum(pace * 10),
+            "latlng": sample_route(distance[-1] + 10, 10)}
 
 
 def prepare(activities):
@@ -167,6 +202,14 @@ def prepare(activities):
         (df["Distance (km)"] > 0) & (df["Time (h)"] > 0)
     )
     df["Pain flag"] = df["Name"].map(is_pain_flag)
+    if "route" in raw:
+        df["Route"] = raw["route"]
+    else:
+        maps = raw["map"] if "map" in raw else [None] * len(raw)
+        df["Route"] = [decode_polyline((m.get("summary_polyline") or "") if isinstance(m, dict) else "")
+                       for m in maps]
+    df["Turns"] = df["Route"].map(net_turns).astype(float)
+    df["Gear"] = raw["gear_id"] if "gear_id" in raw else None
     return df.sort_values("Date", ascending=False, ignore_index=True)
 
 
@@ -205,6 +248,38 @@ def analyse_runs(df):
     paced = runs.loc[runs["Distance (km)"] >= 1.5, "5k pace"]
     runs["Form"] = paced.rolling(5, min_periods=3).median()
     return runs
+
+
+def net_turns(route):
+    """Full turns made over a route: positive is left (counter-clockwise), negative is right.
+
+    One lap of a loop is one turn. Left and right bends on the way cancel out.
+    """
+    if len(route) < 10:
+        return np.nan
+    lat, lon = np.radians(np.asarray(route, dtype=float)).T
+    x, y = lon * np.cos(lat[0]) * 6_371_000, lat * 6_371_000
+    along = np.append(0, np.cumsum(np.hypot(np.diff(x), np.diff(y))))
+    keep = np.append(True, np.diff(along) > 0)
+    along, x, y = along[keep], x[keep], y[keep]
+    if along[-1] < 500:
+        return np.nan
+    grid = np.arange(0, along[-1], 25)  # every 25 m, which smooths out GPS wobble
+    heading = np.arctan2(np.diff(np.interp(grid, along, y)), np.diff(np.interp(grid, along, x)))
+    change = (np.diff(heading) + np.pi) % (2 * np.pi) - np.pi
+    return change.sum() / (2 * np.pi)
+
+
+def turn_summary(runs):
+    """How one-sided the laps are. None if there are too few runs with laps to judge."""
+    laps = runs.loc[runs["Turns"].abs() >= 0.95, "Turns"]
+    if len(laps) < 5:
+        return None
+    left = (laps > 0).sum()
+    side = "left" if left * 2 >= len(laps) else "right"
+    count = left if side == "left" else len(laps) - left
+    return {"side": side, "count": int(count), "runs": len(laps), "share": count / len(laps),
+            "direction": "counter-clockwise" if side == "left" else "clockwise"}
 
 
 def longest_streak(dates):
@@ -438,6 +513,123 @@ def form_chart(runs, df, start, color):
     return fig
 
 
+def turns_chart(runs, df, start):
+    data = runs[runs["Turns"].notna() & (runs["Date"] >= start)]
+    colors = {"Left": "#338ced" if is_dark() else "#257de0", "Right": "#e76624" if is_dark() else "#f47230"}
+    fig = go.Figure()
+    for side, part in [("Left", data[data["Turns"] >= 0]), ("Right", data[data["Turns"] < 0])]:
+        fig.add_bar(
+            x=part["Date"].dt.normalize(), y=part["Turns"], name=f"{side} turns", width=20 * 3600 * 1000,
+            marker_color=colors[side], customdata=list(zip(part["Turns"].abs(), part["Distance (km)"])),
+            hovertemplate="%{x|%d %b %Y}<br>%{customdata[0]:.1f} full turns " + side.lower()
+                          + "<br>%{customdata[1]:.1f} km<extra></extra>",
+        )
+    style(fig, "Net full turns")
+    fig.update_layout(barmode="relative", showlegend=True, legend=dict(y=-0.15, yanchor="top"),
+                      margin=dict(t=25))
+    mark_pain(fig, df, start)
+    return fig
+
+
+def calendar_chart(df, start, end):
+    """One square per day, darker for more distance."""
+    first = start - pd.Timedelta(days=start.dayofweek)
+    days = pd.date_range(first, end)
+    km = df.groupby(df["Date"].dt.normalize())["Distance (km)"].sum().reindex(days, fill_value=0)
+    grid = pd.DataFrame({"week": days - pd.to_timedelta(days.dayofweek, unit="D"),
+                         "day": days.dayofweek, "km": km.values, "date": days.strftime("%d %b %Y")})
+    amounts = grid.pivot(index="day", columns="week", values="km")
+    scale = ([[0, "#2a2a2a"], [0.001, "#0e3d7e"], [1, "#9dc8f7"]] if is_dark()
+             else [[0, "#efefef"], [0.001, "#cce3fd"], [1, "#0f4a96"]])
+    fig = go.Figure(go.Heatmap(
+        x=amounts.columns, y=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], z=amounts.values,
+        customdata=grid.pivot(index="day", columns="week", values="date").values,
+        colorscale=scale, zmin=0, zmax=max(1, km.max()), xgap=2, ygap=2, colorbar=dict(title="km", thickness=10),
+        hovertemplate="%{customdata}<br>%{z:.1f} km<extra></extra>", hoverongaps=False,
+    ))
+    style(fig, None)
+    fig.update_layout(height=250)
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    return fig
+
+
+def base_map(fig, points):
+    """Street map centred on the given points, zoomed to fit them."""
+    lat, lon = np.asarray(points, dtype=float).T
+    span = max(np.ptp(lat), np.ptp(lon) * np.cos(np.radians(lat.mean())), 0.002)
+    fig.update_layout(
+        height=480, margin=dict(l=0, r=0, t=0, b=0), dragmode="pan", hovermode="closest",
+        map=dict(style="open-street-map", zoom=float(np.clip(np.log2(360 / span) - 0.6, 1, 17)),
+                 center=dict(lat=float((lat.max() + lat.min()) / 2), lon=float((lon.max() + lon.min()) / 2))),
+        legend=dict(orientation="h", y=-0.02, yanchor="top", x=0),
+    )
+    return fig
+
+
+def show_map(fig):
+    st.plotly_chart(fig, config={"scrollZoom": True, "displaylogo": False})
+
+
+def route_map(streams):
+    """Route coloured by pace, compared with the average pace of the same activity."""
+    distance = np.maximum.accumulate(np.asarray(streams["distance"], dtype=float))
+    clock = np.asarray(streams["time"], dtype=float)
+    lat, lon = np.asarray(streams["latlng"], dtype=float).T
+    grid = np.arange(0, distance[-1], 20)
+    glat, glon = np.interp(grid, distance, lat), np.interp(grid, distance, lon)
+    ends, starts = np.minimum(grid + 60, distance[-1]), np.maximum(grid - 40, 0)
+    pace = (np.interp(ends, distance, clock) - np.interp(starts, distance, clock)) / (ends - starts)
+    pace = pace * 1000 / 60
+    relative = pace / (clock[-1] / distance[-1] * 1000 / 60) - 1
+
+    fig = go.Figure()
+    for name, mask, color in [
+        ("Close to average", np.abs(relative) <= 0.05, "#555555"),
+        ("Over 5% faster", relative < -0.05, "#1b64be"),
+        ("Over 5% slower", relative > 0.05, "#e0560a"),
+    ]:
+        xs, ys, notes = [], [], []
+        for n in np.flatnonzero(mask[:-1]):  # one short piece per 20 m, with gaps between groups
+            note = f"{grid[n] / 1000:.1f} km: {format_pace(pace[n])} /km"
+            ys += [glat[n], glat[n + 1], None]
+            xs += [glon[n], glon[n + 1], None]
+            notes += [note, note, ""]
+        if xs:
+            fig.add_scattermap(lat=ys, lon=xs, text=notes, name=name, mode="lines",
+                               line=dict(color=color, width=4), hovertemplate="%{text}<extra></extra>")
+    marks = np.arange(1000, distance[-1], 1000)
+    if len(marks):
+        fig.add_scattermap(
+            lat=np.interp(marks, distance, lat), lon=np.interp(marks, distance, lon), mode="markers",
+            name="Each km", marker=dict(size=9, color="#191919"),
+            text=[f"{m / 1000:.0f} km" for m in marks], hovertemplate="%{text}<extra></extra>")
+    for name, n, color in [("Start", 0, "#008a17"), ("Finish", -1, "#dc3c3d")]:
+        fig.add_scattermap(lat=[lat[n]], lon=[lon[n]], mode="markers", name=name,
+                           marker=dict(size=14, color=color), hovertemplate=name + "<extra></extra>")
+    return base_map(fig, np.column_stack([lat, lon]))
+
+
+def all_routes_map(df):
+    fig = go.Figure()
+    points = []
+    for group, color in [("Runs", "#1b64be"), ("Other activities", "#e0560a")]:
+        part = df[df["Sport"].isin(RUN_SPORTS) == (group == "Runs")]
+        xs, ys, notes = [], [], []
+        for _, row in part.iterrows():
+            lat, lon = zip(*row["Route"])
+            ys += [*lat, None]
+            xs += [*lon, None]
+            notes += [f"{row['Date']:%d %b %Y}: {row['Distance (km)']:.1f} km"] * (len(lat) + 1)
+            points.append(np.median(row["Route"], axis=0))
+        if xs:
+            fig.add_scattermap(lat=ys, lon=xs, text=notes, name=group, mode="lines", opacity=0.45,
+                               line=dict(color=color, width=3), hovertemplate="%{text}<extra></extra>")
+    # Open on the usual area, so one far-away activity doesn't zoom the map out.
+    centre = np.median(points, axis=0)
+    near = [p for route in df["Route"] for p in route if np.abs(np.asarray(p) - centre).max() < 0.05]
+    return base_map(fig, near)
+
+
 def splits_chart(splits, color):
     fig = go.Figure(go.Scatter(
         x=splits["Km"], y=splits["Pace"], mode="lines+markers",
@@ -542,6 +734,11 @@ def knee_tab(df, runs, start, today, color):
                           f"({km_text(run['Longest before'])}).")
         if found["streak"] >= 3:
             points.append(f"You ran **{found['streak']} days in a row**, with no recovery day between.")
+        laps = found["window"].loc[found["window"]["Turns"].abs() >= 0.95, "Turns"]
+        if len(laps) >= 3 and (laps > 0).all() | (laps < 0).all():
+            side = "left" if laps.iloc[0] > 0 else "right"
+            points.append(f"All **{len(laps)} runs with laps turned {side}**, about "
+                          f"{laps.abs().sum():.0f} full turns, with none the other way.")
         if points:
             st.markdown("\n".join(f"- {p}" for p in points))
         else:
@@ -559,6 +756,25 @@ def knee_tab(df, runs, start, today, color):
         "runners, injuries were more frequent when a single run went more than 10% beyond that. "
         "[Read the study](https://pmc.ncbi.nlm.nih.gov/articles/PMC12421110)"
     )
+    turns = turn_summary(runs[runs["Date"] >= start])
+    if turns:
+        st.subheader("Which way do you turn?")
+        if turns["share"] >= 0.8:
+            st.warning(
+                f"**{'All' if turns['share'] == 1 else str(turns['count']) + ' of'} your {turns['runs']} runs with laps turned {turns['side']}** "
+                f"({turns['direction']}). That puts your {turns['side']} leg on the inside of the bend "
+                "again and again, so your two legs aren't loaded equally."
+            )
+        else:
+            st.write(f"Your laps are fairly balanced: {turns['count']} of {turns['runs']} turned {turns['side']}.")
+        show(turns_chart(runs, df, start))
+        st.caption(
+            "Estimated from GPS. One lap of a loop counts as one full turn, and an about-turn as half. "
+            "In a case study of a 24-hour race run only clockwise, about half of the leading runners "
+            "asked had pain in the right knee, the inside one. That is a clue, not proof, for shorter runs. "
+            "[Read the study](https://pmc.ncbi.nlm.nih.gov/articles/PMC7460473)"
+        )
+
     st.subheader("Weekly running load")
     show(volume_chart(runs, df, start, today, color))
     st.caption("Useful as context. The same study found single long runs a clearer warning sign than weekly totals.")
@@ -703,6 +919,111 @@ def inside_tab(runs, color):
     })
 
 
+def map_tab(df, start):
+    mapped = df[(df["Route"].map(len) >= 2) & (df["Date"] >= start)]
+    if mapped.empty:
+        st.write("No activities with GPS in this period. Treadmill runs have no map.")
+        return
+    view = st.radio("View", ["One activity", "All routes"], horizontal=True, label_visibility="collapsed")
+    if view == "All routes":
+        show_map(all_routes_map(mapped))
+        st.caption(f"{len(mapped)} activities with GPS. Stronger colour means you go there more often.")
+    else:
+        rows = {row["id"]: row for _, row in mapped.iterrows()}
+        chosen = st.selectbox("Activity", list(rows), format_func=lambda key: (
+            f"{rows[key]['Date']:%d %b %Y}, {rows[key]['Sport']} {rows[key]['Distance (km)']:.1f} km: "
+            f"{rows[key]['Name']}"))
+        row, streams = rows[chosen], None
+        try:
+            with st.spinner("Loading the route..."):
+                streams = load_streams(row)
+        except requests.RequestException:
+            st.caption("Strava's detailed recording isn't available right now, so this is the simple route.")
+        if (streams and len(streams.get("latlng", [])) == len(streams["distance"])
+                and len(streams["distance"]) > 10 and streams["distance"][-1] > 200):
+            show_map(route_map(streams))
+        else:
+            show_map(all_routes_map(mapped[mapped["id"] == chosen]))
+        a, b, c = st.columns(3)
+        a.metric("Distance", km_text(row["Distance (km)"]), border=True)
+        speed = row["Speed (km/h)"]
+        b.metric("Average pace", f"{format_pace(60 / speed)} /km" if speed > 0 else "-", border=True)
+        turns = row["Turns"]
+        c.metric("Net full turns", "-" if np.isnan(turns) else
+                 f"{abs(turns):.1f} {'left' if turns > 0 else 'right'}", border=True)
+    st.caption("Your routes can reveal where you live. Only you see this after logging in, but take care with screenshots.")
+
+
+def gear_name(gear_id):
+    names = st.session_state.setdefault("gear names", {})
+    if gear_id not in names:
+        try:
+            names[gear_id] = (gear_id if st.session_state.get("demo")
+                              else fetch_gear_name(st.session_state["token"], gear_id) or gear_id)
+        except requests.RequestException:
+            return f"Shoes {gear_id}"
+    return names[gear_id]
+
+
+def habits_tab(df, runs, start, today):
+    current, recent = df[df["Date"] >= start], runs[runs["Date"] >= start]
+    if current.empty:
+        st.write("No activities in this period. Try a longer one.")
+        return
+    active = current["Date"].dt.normalize().nunique()
+    weeks = max(1, ((today - start).days + 1) / 7)
+    dates = pd.Series(sorted(set(current["Date"].dt.normalize())))
+    a, b, c = st.columns(3)
+    a.metric("Active days per week", f"{active / weeks:.1f}", border=True)
+    b.metric("Longest gap between active days",
+             f"{int(dates.diff().dt.days.max())} days" if len(dates) > 1 else "-", border=True)
+    c.metric("Most days running in a row", longest_streak(recent["Date"]), border=True)
+
+    st.subheader("Your training calendar")
+    show(calendar_chart(df, start, today))
+    st.caption("Distance per day, all sports. Look for gaps followed by a sudden dark patch.")
+
+    if not recent.empty:
+        st.subheader("Records in this period")
+        weekly = recent.groupby(recent["Date"].dt.to_period("W-SUN"))["Distance (km)"].sum()
+        longest = recent.loc[recent["Distance (km)"].idxmax()]
+        records = [("Longest run", km_text(longest["Distance (km)"]), f"{longest['Date']:%d %b %Y}"),
+                   ("Biggest week", km_text(weekly.max()), f"Week of {weekly.idxmax().start_time:%d %b %Y}")]
+        for low, high in [(3, 5), (5, 8), (8, 15), (15, 100)]:
+            part = recent[recent["Distance (km)"].between(low, high, inclusive="left")]
+            if len(part):
+                best = part.loc[part["Pace"].idxmin()]
+                label = f"Fastest run of {low} to {high} km" if high < 100 else f"Fastest run over {low} km"
+                records.append((label, f"{format_pace(best['Pace'])} /km over {km_text(best['Distance (km)'])}",
+                                f"{best['Date']:%d %b %Y}"))
+        st.dataframe(pd.DataFrame(records, columns=["Record", "Result", "Date"]), hide_index=True)
+
+        paced = recent[recent["Distance (km)"] >= 1.5]
+        morning = paced.loc[paced["Date"].dt.hour < 12, "5k pace"]
+        evening = paced.loc[paced["Date"].dt.hour >= 16, "5k pace"]
+        if len(morning) >= 3 and len(evening) >= 3:
+            st.subheader("Morning or evening?")
+            a, b = st.columns(2)
+            a.metric(f"Morning ({len(morning)} runs)", f"{format_pace(morning.median())} /km", border=True)
+            b.metric(f"Evening ({len(evening)} runs)", f"{format_pace(evening.median())} /km", border=True)
+            st.caption("Typical pace, adjusted to 5 km. Small numbers of runs make this a rough guide.")
+
+    shod = df[df["Gear"].notna() & df["Sport"].isin(RUN_SPORTS | {"Walk", "Hike"})]
+    if not shod.empty:
+        st.subheader("Shoes")
+        table = shod.groupby("Gear").agg(
+            Activities=("id", "count"), Km=("Distance (km)", "sum"),
+            First=("Date", "min"), Last=("Date", "max"),
+        ).sort_values("Km", ascending=False).reset_index()
+        table["Gear"] = table["Gear"].map(gear_name)
+        st.dataframe(table, hide_index=True, column_config={
+            "Gear": "Shoes", "Km": st.column_config.NumberColumn(format="%.0f"),
+            "First": st.column_config.DateColumn("First used", format="D MMM YYYY"),
+            "Last": st.column_config.DateColumn("Last used", format="D MMM YYYY"),
+        })
+        st.caption("All time, counting only activities where you picked the shoes in Strava.")
+
+
 def overview_tab(df, days, demo):
     # A sport keeps its colour whatever the filters say. From the 4th on: "Other".
     palette = ["#338ced", "#e76624", "#00a888"] if is_dark() else ["#257de0", "#f47230", "#00b894"]
@@ -765,7 +1086,7 @@ def overview_tab(df, days, demo):
             st.write("No activities with distance in this period.")
 
     st.subheader("Activities")
-    table = current.drop(columns=["Group", "id", "Pain flag"])
+    table = current.drop(columns=["Group", "id", "Pain flag", "Route", "Turns", "Gear"])
     column_config = {
         "Date": st.column_config.DatetimeColumn(format="D MMM YYYY, HH:mm"),
         **{c: st.column_config.NumberColumn(format="%.1f")
@@ -790,8 +1111,10 @@ def dashboard():
     if not activities:
         st.write("No activities found in this Strava account yet.")
         return
-    df = prepare(activities)
-    runs = analyse_runs(df)
+    if "prepared" not in st.session_state:
+        df = prepare(activities)
+        st.session_state["prepared"] = df, analyse_runs(df)
+    df, runs = (frame.copy() for frame in st.session_state["prepared"])
 
     ranges = {"Last 30 days": 30, "Last 90 days": 90, "Last 6 months": 182,
               "Last 12 months": 365, "All time": None}
@@ -802,7 +1125,7 @@ def dashboard():
             st.session_state.clear()
             st.rerun()
     elif right.button("Refresh data"):
-        for key in ["activities", "streams", "inside"]:
+        for key in ["activities", "prepared", "streams", "inside"]:
             st.session_state.pop(key, None)
         st.rerun()
 
@@ -810,8 +1133,8 @@ def dashboard():
     start = today - pd.Timedelta(days=days - 1) if days else df["Date"].min().normalize()
     color = "#338ced" if is_dark() else "#257de0"
 
-    knee, performance, inside, overview = st.tabs(
-        ["Knee and load", "Performance", "Inside a run", "Overview"])
+    knee, performance, routes, inside, habits, overview = st.tabs(
+        ["Knee and load", "Performance", "Map", "Inside a run", "Habits", "Overview"])
     if runs.empty:
         for tab in (knee, performance, inside):
             tab.write("No runs found yet.")
@@ -822,6 +1145,10 @@ def dashboard():
             performance_tab(df, runs, start, color)
         with inside:
             inside_tab(runs, color)
+    with routes:
+        map_tab(df, start)
+    with habits:
+        habits_tab(df, runs, start, today)
     with overview:
         overview_tab(df, days, demo)
     if not demo:
